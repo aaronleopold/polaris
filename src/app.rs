@@ -279,7 +279,13 @@ impl App {
 		.await?
 		{
 			self.playlist_manager
-				.save_playlist(&name, &owner, songs)
+				.save_playlist(
+					&name,
+					&owner,
+					songs,
+					playlist::v1::PlaylistVisibility::Private,
+					None,
+				)
 				.await?;
 		}
 

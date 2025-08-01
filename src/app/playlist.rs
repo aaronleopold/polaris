@@ -34,7 +34,17 @@ type PlaylistModelKey = v1::PlaylistModelKey;
 
 pub mod v1 {
 
+	use utoipa::ToSchema;
+
 	use super::*;
+
+	#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq, ToSchema)]
+	pub enum PlaylistVisibility {
+		#[default]
+		Private,
+		Public,
+		Shared,
+	}
 
 	#[derive(Debug, Default, Serialize, Deserialize)]
 	#[native_model(id = 1, version = 1)]
@@ -46,11 +56,36 @@ pub mod v1 {
 		pub duration: Duration,
 		pub num_songs_by_genre: BTreeMap<String, u32>,
 		pub virtual_paths: Vec<PathBuf>,
+		#[serde(default)]
+		pub visibility: PlaylistVisibility,
 	}
 
 	impl PlaylistModel {
 		fn custom_id(&self) -> (&str, &str) {
 			(&self.owner, &self.name)
+		}
+	}
+
+	#[derive(Default, Clone, Debug, Serialize, Deserialize, ToSchema)]
+	pub enum SharedPlaylistRole {
+		#[default]
+		Reader = 1,
+		Writer = 2,
+		Maintainer = 3,
+	}
+
+	#[derive(Debug, Default, Serialize, Deserialize)]
+	#[native_model(id = 1, version = 1)]
+	#[native_db(primary_key(custom_id -> (&str, &str)))]
+	pub struct SharedPlaylistToUser {
+		pub playlist: String,
+		pub username: String,
+		pub role: SharedPlaylistRole,
+	}
+
+	impl SharedPlaylistToUser {
+		fn custom_id(&self) -> (&str, &str) {
+			(&self.playlist, &self.username)
 		}
 	}
 }
@@ -86,12 +121,49 @@ impl Manager {
 			let owner = owner.to_owned();
 			move || {
 				let transaction = manager.db.r_transaction()?;
-				let mut playlists = transaction
+
+				let private_playlists = transaction
 					.scan()
 					.secondary::<PlaylistModel>(PlaylistModelKey::owner)?
 					.range(owner.as_str()..=owner.as_str())?
 					.filter_map(|p| p.ok())
+					.filter(|p| p.visibility == v1::PlaylistVisibility::Private)
 					.map(PlaylistHeader::from)
+					.collect::<Vec<_>>();
+
+				let public_playlists = transaction
+					.scan()
+					.primary::<PlaylistModel>()?
+					.all()?
+					.filter_map(|p| p.ok())
+					.filter(|p| p.visibility == v1::PlaylistVisibility::Public)
+					.map(PlaylistHeader::from)
+					.collect::<Vec<_>>();
+
+				let user_to_playlists = transaction
+					.scan()
+					.primary::<v1::SharedPlaylistToUser>()?
+					.range(..=owner.as_str())?
+					.filter_map(|s| s.ok())
+					.map(|s| s.playlist)
+					.collect::<Vec<_>>();
+
+				let shared_playlists = transaction
+					.scan()
+					.primary::<v1::PlaylistModel>()?
+					.all()?
+					.filter_map(|p| p.ok())
+					.filter(|p| {
+						p.visibility == v1::PlaylistVisibility::Shared
+							&& user_to_playlists.contains(&p.name)
+					})
+					.map(PlaylistHeader::from)
+					.collect::<Vec<_>>();
+
+				let mut playlists = private_playlists
+					.into_iter()
+					.chain(public_playlists)
+					.chain(shared_playlists)
 					.collect::<Vec<_>>();
 
 				let collator_options = {
@@ -113,6 +185,8 @@ impl Manager {
 		name: &str,
 		owner: &str,
 		songs: Vec<index::Song>,
+		visibility: v1::PlaylistVisibility,
+		users_to_roles: Option<HashMap<String, v1::SharedPlaylistRole>>,
 	) -> Result<(), Error> {
 		spawn_blocking({
 			let manager = self.clone();
@@ -135,12 +209,49 @@ impl Manager {
 
 				let virtual_paths = songs.into_iter().map(|s| s.virtual_path).collect();
 
+				let existing_playlist = transaction
+					.get()
+					.primary::<PlaylistModel>((owner.as_str(), name.as_str()))?;
+
+				if let Some(existing) = existing_playlist {
+					// Just trash the existing mappings, this is arguably overkill for things
+					// like renaming a playlist, but I don't have the time to invest in some
+					// more robust logic to reconcile the mappings properly.
+					let shared_playlist_to_user = transaction
+						.scan()
+						.primary::<v1::SharedPlaylistToUser>()?
+						.start_with(existing.name.clone())?
+						.filter_map(|s| s.ok())
+						.filter(|s| s.playlist == existing.name)
+						.collect::<Vec<_>>();
+
+					for shared in shared_playlist_to_user {
+						transaction.remove::<v1::SharedPlaylistToUser>(shared)?;
+					}
+
+					match (visibility, users_to_roles) {
+						(v1::PlaylistVisibility::Shared, Some(users_to_roles)) => {
+							for (user, role) in users_to_roles {
+								transaction.upsert::<v1::SharedPlaylistToUser>(
+									v1::SharedPlaylistToUser {
+										playlist: name.clone(),
+										username: user,
+										role,
+									},
+								)?;
+							}
+						}
+						_ => {}
+					}
+				}
+
 				transaction.upsert::<PlaylistModel>(PlaylistModel {
 					owner: owner.to_owned(),
 					name: name.to_owned(),
 					duration: Duration::from_secs(duration),
 					num_songs_by_genre,
 					virtual_paths,
+					visibility,
 				})?;
 
 				transaction.commit()?;

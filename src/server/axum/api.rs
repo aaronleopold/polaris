@@ -16,8 +16,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
 	app::{auth, config, ddns, index, peaks, playlist, scanner, thumbnail, App},
 	server::{
-		dto, error::APIError, APIMajorVersion, API_ARRAY_SEPARATOR, API_MAJOR_VERSION,
-		API_MINOR_VERSION,
+		dto::{self, SavePlaylistCollaborationInput},
+		error::APIError,
+		APIMajorVersion, API_ARRAY_SEPARATOR, API_MAJOR_VERSION, API_MINOR_VERSION,
 	},
 };
 
@@ -1038,8 +1039,26 @@ async fn put_playlist(
 		.into_iter()
 		.filter_map(|s| s.ok())
 		.collect();
+
+	let (visibility, users_to_roles) = match &playlist.collaboration {
+		SavePlaylistCollaborationInput::Private => {
+			(playlist::v1::PlaylistVisibility::Private, None)
+		}
+		SavePlaylistCollaborationInput::Public => (playlist::v1::PlaylistVisibility::Public, None),
+		SavePlaylistCollaborationInput::Shared(users_to_roles) => (
+			playlist::v1::PlaylistVisibility::Shared,
+			Some(users_to_roles.clone()),
+		),
+	};
+
 	playlist_manager
-		.save_playlist(&name, auth.get_username(), songs)
+		.save_playlist(
+			&name,
+			auth.get_username(),
+			songs,
+			visibility,
+			users_to_roles,
+		)
 		.await?;
 	Ok(())
 }

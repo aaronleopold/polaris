@@ -120,10 +120,22 @@ pub struct Playlist {
 	pub songs: SongList,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+// { "visibility": "private" } or
+// { "visibility": "public" } or
+// { "visibility": "shared", "users": { "alice": "reader", "bob": "writer" } }
+#[serde(tag = "visibility", content = "users")]
+pub enum SavePlaylistCollaborationInput {
+	Private,
+	Public,
+	Shared(HashMap<String, playlist::v1::SharedPlaylistRole>),
+}
+
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct SavePlaylistInput {
 	#[schema(value_type = Vec<String>, examples(json!(["my_music/destiny.mp3", "my_music/dancing_all_night.mp3"])))]
 	pub tracks: Vec<PathBuf>,
+	pub collaboration: SavePlaylistCollaborationInput,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
